@@ -78,7 +78,7 @@ const BT = (() => {
               ${link("index.html", "home", "Find a bus")}
               ${link("routes.html", "routes", "Routes")}
               ${ctx.user ? link("account.html", "account", "My account") : ""}
-              ${ctx.role === "admin" ? link("admin.html", "admin", "Admin") : ""}
+              ${ctx.role === "admin" ? link("admin.html", "admin", "Admin") + link("manage.html", "manage", "Manage data") : ""}
             </ul>
             <ul class="navbar-nav align-items-md-center gap-1">${right}</ul>
           </div>

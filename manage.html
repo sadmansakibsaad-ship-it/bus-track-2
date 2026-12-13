@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manage data – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app"><div class="text-muted">Loading…</div></div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("manage", { requireAdmin: true }); if (!ctx) return;
+  const sb = ctx.sb, E = BT.esc;
+
+  const nice = (m) => /foreign key/i.test(m)
+    ? "This item is still used by other records (for example buses, services or reviews). Remove or change those first."
+    : /duplicate key|unique/i.test(m) ? "That already exists (a duplicate value). Change it and try again." : m;
+
+  // ---------- generic add / edit / delete panel ------------------------------
+  // cfg: table, pk[], select, order, cols[[label, fn]], fields[{n,l,t,opts,req,key}], fixed{}, upsert
+  async function panel(host, cfg) {
+    let editing = null;
+    async function render() {
+      try {
+        let q = sb.from(cfg.table).select(cfg.select || "*");
+        for (const [k, v] of Object.entries(cfg.fixed || {})) q = q.eq(k, v);
+        if (cfg.order) q = q.order(cfg.order);
+        const rows = BT.must(await q);
+        for (const f of cfg.fields) if (f.opts) f._o = await f.opts();
+        const input = (f) => {
+          const id = "f-" + f.n, req = f.req ? "required" : "";
+          if (f.t === "select") return `<select id="${id}" class="form-select" ${req}><option value="">Choose…</option>${f._o.map(([v, l]) => `<option value="${E(v)}">${E(l)}</option>`).join("")}</select>`;
+          if (f.t === "checkbox") return `<div class="form-check mt-2"><input id="${id}" type="checkbox" class="form-check-input" checked><label class="form-check-label" for="${id}">Yes</label></div>`;
+          return `<input id="${id}" class="form-control" type="${f.t || "text"}" ${f.t === "number" ? 'step="any"' : ""} ${req}>`;
+        };
+        host.innerHTML = `
+          <form class="row g-2 align-items-end mb-3 pn-form">
+            ${cfg.fields.map(f => `<div class="col-md-${f.w || 3}"><label class="form-label small mb-0">${f.l}</label>${input(f)}</div>`).join("")}
+            <div class="col-auto"><button class="btn btn-primary pn-save">Add</button>
+              <button type="button" class="btn btn-outline-secondary pn-cancel d-none">Cancel</button></div>
+          </form>
+          <div class="card"><div class="table-responsive"><table class="table table-sm align-middle mb-0">
+            <thead><tr>${cfg.cols.map(c => `<th>${c[0]}</th>`).join("")}<th></th></tr></thead>
+            <tbody>${rows.map((r, i) => `<tr>${cfg.cols.map(c => `<td>${c[1](r)}</td>`).join("")}
+              <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-primary pn-edit" data-i="${i}">Edit</button>
+              <button class="btn btn-sm btn-outline-danger pn-del" data-i="${i}">Delete</button></td></tr>`).join("") ||
+              `<tr><td colspan="${cfg.cols.length + 1}" class="text-muted">Nothing here yet.</td></tr>`}</tbody></table></div></div>
+          <div class="small text-muted mt-1">${rows.length} row${rows.length === 1 ? "" : "s"}</div>`;
+        const form = host.querySelector(".pn-form");
+        const setMode = (row) => {
+          editing = row;
+          host.querySelector(".pn-save").textContent = row ? "Save changes" : "Add";
+          host.querySelector(".pn-cancel").classList.toggle("d-none", !row);
+          for (const f of cfg.fields) {
+            const el = host.querySelector("#f-" + f.n);
+            if (f.t === "checkbox") el.checked = row ? !!row[f.n] : true;
+            else el.value = row ? (row[f.n] ?? "") : "";
+            el.disabled = !!(row && f.key);
+          }
+        };
+        host.querySelector(".pn-cancel").onclick = () => setMode(null);
+        host.querySelectorAll(".pn-edit").forEach(b => b.onclick = () => { setMode(rows[+b.dataset.i]); form.scrollIntoView({ behavior: "smooth", block: "center" }); });
+        host.querySelectorAll(".pn-del").forEach(b => b.onclick = async () => {
+          if (!confirm("Delete this row?")) return;
+          try {
+            let q2 = sb.from(cfg.table).delete();
+            for (const k of cfg.pk) q2 = q2.eq(k, rows[+b.dataset.i][k]);
+            BT.must(await q2); render();
+          } catch (e) { BT.alertBox(nice(e.message)); }
+        });
+        form.onsubmit = async (ev) => {
+          ev.preventDefault();
+          const p = { ...(cfg.fixed || {}) };
+          for (const f of cfg.fields) {
+            const el = host.querySelector("#f-" + f.n);
+            if (el.disabled) { p[f.n] = editing[f.n]; continue; }
+            if (f.t === "checkbox") p[f.n] = el.checked;
+            else if (el.value === "") p[f.n] = null;
+            else p[f.n] = (f.t === "number" || (f.t === "select" && f.num)) ? Number(el.value) : el.value;
+          }
+          try {
+            if (editing && !cfg.upsert) {
+              let q3 = sb.from(cfg.table).update(p);
+              for (const k of cfg.pk) q3 = q3.eq(k, editing[k]);
+              BT.must(await q3);
+            } else if (cfg.upsert) BT.must(await sb.from(cfg.table).upsert(p));
+            else BT.must(await sb.from(cfg.table).insert(p));
+            render();
+          } catch (e) { BT.alertBox(nice(e.message)); }
+        };
+        setMode(null);
+      } catch (e) { BT.alertBox(e.message); }
+    }
+    render();
+  }
+
+  // ---------- lookups --------------------------------------------------------
+  const lookup = (table, idc, label) => async () =>
+    BT.must(await sb.from(table).select("*").order(label)).map(r => [r[idc], typeof label === "function" ? label(r) : r[label]]);
+  const opOpts = lookup("operator", "operator_id", "name");
+  const busOpts = lookup("bus", "bus_id", "bus_name");
+  const stopOpts = async () => BT.must(await sb.from("bus_stop").select("stop_id,stop_name,area").order("stop_name")).map(s => [s.stop_id, s.stop_name + (s.area ? " – " + s.area : "")]);
+  const routeOpts = async () => BT.must(await sb.from("route").select("route_id,route_number,route_name").order("route_number")).map(r => [r.route_id, r.route_number + " – " + r.route_name]);
+  const strOpts = (arr) => async () => arr.map(x => [x, x]);
+
+  // small selector that re-renders a panel for the chosen parent
+  async function withParent(host, label, optsFn, build) {
+    const opts = await optsFn();
+    host.innerHTML = `<div class="row g-2 mb-3"><div class="col-md-6"><label class="form-label small mb-0">${label}</label>
+      <select class="form-select" id="parent-sel"><option value="">Choose…</option>${opts.map(([v, l]) => `<option value="${E(v)}">${E(l)}</option>`).join("")}</select></div></div>
+      <div id="parent-body"></div>`;
+    host.querySelector("#parent-sel").onchange = (e) => {
+      const body = host.querySelector("#parent-body");
+      body.innerHTML = "";
+      if (e.target.value) build(body, Number(e.target.value));
+    };
+  }
+
+  // ---------- tabs -----------------------------------------------------------
+  const tabs = {
+    buses: ["Buses", (h) => panel(h, {
+      table: "bus", pk: ["bus_id"], select: "*, operator:operator_id(name)", order: "bus_name",
+      cols: [["Bus", r => `<a href="bus.html?id=${r.bus_id}">${E(r.bus_name)}</a>`], ["Type", r => E(r.bus_type || "")],
+             ["Operator", r => E(r.operator?.name || "")], ["Status", r => E(r.status)]],
+      fields: [{ n: "bus_name", l: "Bus name", req: 1 }, { n: "bus_type", l: "Type", t: "select", opts: strOpts(["AC", "Non-AC", "Sleeper"]) },
+               { n: "operator_id", l: "Operator", t: "select", num: 1, req: 1, opts: opOpts },
+               { n: "status", l: "Status", t: "select", req: 1, opts: strOpts(["Active", "Inactive", "Maintenance"]) }]
+    })],
+    operators: ["Operators", async (h) => {
+      h.innerHTML = `<h5>Operators</h5><div id="op1"></div><h5 class="mt-4">Contact numbers</h5><div id="op2"></div>`;
+      panel(h.querySelector("#op1"), { table: "operator", pk: ["operator_id"], order: "name",
+        cols: [["ID", r => r.operator_id], ["Name", r => E(r.name)]], fields: [{ n: "name", l: "Operator name", req: 1, w: 6 }] });
+      withParent(h.querySelector("#op2"), "Operator", opOpts, (body, id) => panel(body, {
+        table: "operator_contact", pk: ["operator_id", "contact_no"], fixed: { operator_id: id }, order: "contact_no",
+        cols: [["Contact number", r => E(r.contact_no)]], fields: [{ n: "contact_no", l: "Contact number", req: 1, w: 6 }] }));
+    }],
+    stops: ["Bus stops", (h) => panel(h, {
+      table: "bus_stop", pk: ["stop_id"], order: "stop_name",
+      cols: [["Stop", r => E(r.stop_name)], ["Area", r => E(r.area || "")], ["Latitude", r => r.latitude ?? ""], ["Longitude", r => r.longitude ?? ""]],
+      fields: [{ n: "stop_name", l: "Stop name", req: 1 }, { n: "area", l: "Area" }, { n: "latitude", l: "Latitude", t: "number", w: 2 }, { n: "longitude", l: "Longitude", t: "number", w: 2 }]
+    })],
+    routes: ["Routes", async (h) => {
+      h.innerHTML = `<h5>Routes</h5><div id="r1"></div><h5 class="mt-4">Stops of a route (in order)</h5>
+        <div class="form-text mb-2">Stops are ordered by the sequence number. Leave gaps (10, 20, 30) so you can insert a stop later.</div><div id="r2"></div>`;
+      panel(h.querySelector("#r1"), { table: "route", pk: ["route_id"], order: "route_number",
+        cols: [["Number", r => `<a href="routes.html?id=${r.route_id}">${E(r.route_number)}</a>`], ["Name", r => E(r.route_name)], ["Active", r => r.is_active ? "Yes" : "No"]],
+        fields: [{ n: "route_number", l: "Route number", req: 1, w: 2 }, { n: "route_name", l: "Route name", req: 1, w: 5 }, { n: "is_active", l: "Active", t: "checkbox", w: 2 }] });
+      withParent(h.querySelector("#r2"), "Route", routeOpts, (body, id) => panel(body, {
+        table: "route_stop", pk: ["route_id", "stop_id"], fixed: { route_id: id }, upsert: true, order: "stop_sequence",
+        select: "route_id,stop_id,stop_sequence,stop:stop_id(stop_name)",
+        cols: [["#", r => r.stop_sequence], ["Stop", r => E(r.stop?.stop_name || "")]],
+        fields: [{ n: "stop_id", l: "Stop", t: "select", num: 1, req: 1, key: 1, opts: stopOpts, w: 5 }, { n: "stop_sequence", l: "Sequence no.", t: "number", req: 1, w: 2 }] }));
+    }],
+    services: ["Services (bus on route)", (h) => panel(h, {
+      table: "service", pk: ["service_id"], select: "*, bus:bus_id(bus_name), route:route_id(route_number)", order: "service_id",
+      cols: [["Bus", r => E(r.bus?.bus_name || "")], ["Route", r => E(r.route?.route_number || "")], ["Type", r => E(r.service_type || "")],
+             ["First", r => BT.fmtTime(r.first_departure)], ["Last", r => BT.fmtTime(r.last_departure)]],
+      fields: [{ n: "bus_id", l: "Bus", t: "select", num: 1, req: 1, opts: busOpts }, { n: "route_id", l: "Route", t: "select", num: 1, req: 1, opts: routeOpts },
+               { n: "service_type", l: "Type", t: "select", opts: strOpts(["Regular", "Express"]), w: 2 },
+               { n: "first_departure", l: "First departure", t: "time", w: 2 }, { n: "last_departure", l: "Last departure", t: "time", w: 2 }]
+    })],
+    fares: ["Fares", async (h) => {
+      const svc = BT.must(await sb.from("service").select("service_id,route_id,bus:bus_id(bus_name),route:route_id(route_number)").order("service_id"));
+      const opts = async () => svc.map(s => [s.service_id, `${s.bus?.bus_name} on ${s.route?.route_number}`]);
+      withParent(h, "Service (a bus on a route)", opts, async (body, sid) => {
+        const route_id = svc.find(s => s.service_id === sid).route_id;
+        const rs = BT.must(await sb.from("route_stop").select("stop_id,stop_sequence,stop:stop_id(stop_name)").eq("route_id", route_id).order("stop_sequence"));
+        const stopsHere = async () => rs.map(r => [r.stop_id, r.stop?.stop_name]);
+        body.innerHTML = `<div class="card card-body mb-3"><div class="fw-semibold mb-1">Generate all fares automatically</div>
+          <form id="gen" class="row g-2 align-items-end"><div class="col-auto"><label class="small mb-0">Base fare ৳</label><input id="g-base" type="number" class="form-control" value="10" min="0"></div>
+          <div class="col-auto"><label class="small mb-0">Per stop ৳</label><input id="g-per" type="number" class="form-control" value="5" min="0"></div>
+          <div class="col-auto"><button class="btn btn-outline-primary">Generate / overwrite</button></div></form></div><div id="fare-panel"></div>`;
+        body.querySelector("#gen").onsubmit = async (ev) => {
+          ev.preventDefault();
+          const base = +body.querySelector("#g-base").value, per = +body.querySelector("#g-per").value, rows = [];
+          for (const a of rs) for (const z of rs) if (z.stop_sequence > a.stop_sequence)
+            rows.push({ service_id: sid, from_stop: a.stop_id, to_stop: z.stop_id, amount: Math.round(base + per * (z.stop_sequence - a.stop_sequence)) });
+          try { BT.must(await sb.from("fare").upsert(rows)); BT.alertBox(`${rows.length} fares saved.`, "success"); mountFares(); }
+          catch (e) { BT.alertBox(nice(e.message)); }
+        };
+        const mountFares = () => panel(body.querySelector("#fare-panel"), {
+          table: "fare", pk: ["service_id", "from_stop", "to_stop"], fixed: { service_id: sid }, upsert: true,
+          select: "*, from:from_stop(stop_name), to:to_stop(stop_name)", order: "amount",
+          cols: [["From", r => E(r.from?.stop_name || "")], ["To", r => E(r.to?.stop_name || "")], ["Fare", r => BT.taka(r.amount)]],
+          fields: [{ n: "from_stop", l: "From stop", t: "select", num: 1, req: 1, key: 1, opts: stopsHere, w: 4 }, { n: "to_stop", l: "To stop", t: "select", num: 1, req: 1, key: 1, opts: stopsHere, w: 4 },
+                   { n: "amount", l: "Fare ৳", t: "number", req: 1, w: 2 }] });
+        mountFares();
+      });
+    }],
+    alts: ["Alternative routes", (h) => panel(h, {
+      table: "alternative_route", pk: ["preferred_route_id", "alternative_route_id"], upsert: true, order: "priority",
+      select: "*, pre:route!preferred_route_id(route_number), alt:route!alternative_route_id(route_number)",
+      cols: [["Route", r => E(r.pre?.route_number || "")], ["Alternative", r => E(r.alt?.route_number || "")], ["Reason", r => E(r.reason || "")], ["Priority", r => r.priority]],
+      fields: [{ n: "preferred_route_id", l: "Route", t: "select", num: 1, req: 1, key: 1, opts: routeOpts, w: 3 }, { n: "alternative_route_id", l: "Alternative", t: "select", num: 1, req: 1, key: 1, opts: routeOpts, w: 3 },
+               { n: "reason", l: "Reason", w: 3 }, { n: "priority", l: "Priority", t: "number", req: 1, w: 1 }]
+    })]
+  };
+
+  BT.$("#app").innerHTML = `<h3>Manage data</h3>
+    <p class="text-muted">Add, edit or delete the master data. Changes show on the website immediately.</p>
+    <ul class="nav nav-tabs mb-3" id="mtabs">${Object.entries(tabs).map(([k, t]) => `<li class="nav-item"><button class="nav-link" data-k="${k}">${t[0]}</button></li>`).join("")}</ul>
+    <div id="tab-body"></div>`;
+  const open = (k) => {
+    document.querySelectorAll("#mtabs .nav-link").forEach(b => b.classList.toggle("active", b.dataset.k === k));
+    BT.$("#alerts").innerHTML = "";
+    const body = BT.$("#tab-body"); body.innerHTML = ""; tabs[k][1](body);
+    history.replaceState(null, "", "#" + k);
+  };
+  document.querySelectorAll("#mtabs .nav-link").forEach(b => b.onclick = () => open(b.dataset.k));
+  open(tabs[location.hash.slice(1)] ? location.hash.slice(1) : "buses");
+
+  BT.sqlBox([
+`-- Buses tab
+INSERT INTO bus (bus_name, bus_type, status, operator_id) VALUES (...);
+UPDATE bus SET ... WHERE bus_id = :id;   DELETE FROM bus WHERE bus_id = :id;`,
+`-- Route stops tab (has_stop, M:N with Stop_sequence)
+INSERT INTO route_stop (route_id, stop_id, stop_sequence) VALUES (...);`,
+`-- Fares tab (weak entity of Service; key = service_id + from_stop + to_stop)
+INSERT INTO fare (service_id, from_stop, to_stop, amount) VALUES (...) ON CONFLICT (service_id, from_stop, to_stop) DO UPDATE SET amount = ...;`,
+`-- All of this works only for admins: policy "admin write" USING (is_admin())`]);
+})();
+</script>
+</body>
+</html>
