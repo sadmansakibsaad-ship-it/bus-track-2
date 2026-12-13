@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bus – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app"><div class="text-muted">Loading…</div></div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("home"); if (!ctx) return;
+  const sb = ctx.sb, id = +BT.param("id");
+  if (!id) { BT.$("#app").innerHTML = `<div class="alert alert-warning">No bus selected. <a href="index.html">Search for one.</a></div>`; return; }
+  const isPassenger = ctx.role === "passenger";
+
+  async function load() {
+    try {
+      const [sumR, services, reviews, saved] = await Promise.all([
+        sb.from("bus_summary").select("*").eq("bus_id", id).maybeSingle(),
+        sb.from("service").select("service_type,first_departure,last_departure,route:route_id(route_id,route_number,route_name)").eq("bus_id", id),
+        sb.from("review_feed").select("*").eq("bus_id", id).order("created_at", { ascending: false }),
+        isPassenger ? sb.from("saves_bus").select("bus_id").eq("bus_id", id).maybeSingle() : Promise.resolve({ data: null })
+      ]);
+      const s = BT.must(sumR);
+      if (!s) { BT.$("#app").innerHTML = `<div class="alert alert-warning">Bus not found.</div>`; return; }
+      const cts = BT.must(await sb.from("operator_contact").select("contact_no").eq("operator_id", s.operator_id));
+      const svc = BT.must(services), rev = BT.must(reviews);
+      draw(s, cts, svc, rev, !!saved.data);
+    } catch (e) { BT.alertBox(e.message); }
+  }
+
+  function draw(s, cts, svc, rev, isSaved) {
+    const parts = [["Cleanliness", s.avg_cleanliness], ["Comfort", s.avg_comfort],
+                   ["Punctuality", s.avg_punctuality], ["Staff behaviour", s.avg_staff_behaviour]];
+    BT.$("#app").innerHTML = `
+      <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+        <div>
+          <h2 class="mb-0">${BT.esc(s.bus_name)}</h2>
+          <div class="text-muted">${BT.esc(s.operator_name)} · ${BT.esc(s.bus_type || "")} ·
+            <span class="badge ${s.status === "Active" ? "bg-success" : "bg-secondary"}">${BT.esc(s.status)}</span></div>
+        </div>
+        ${isPassenger ? `<button id="save-btn" class="btn ${isSaved ? "btn-warning" : "btn-outline-primary"}">${isSaved ? "★ Saved" : "☆ Save bus"}</button>` : ""}
+      </div>
+      <div class="row g-3 mb-3">
+        <div class="col-md-4"><div class="card h-100"><div class="card-body text-center">
+          <div class="text-muted small">Reliability score</div>
+          <div class="display-5">${BT.scoreBadge(s.reliability_score)}</div>
+          <div class="small text-muted mt-2">${s.review_count} review${s.review_count == 1 ? "" : "s"} · ${s.report_count} open report${s.report_count == 1 ? "" : "s"}</div>
+          <div class="mt-1">${s.review_count ? BT.stars(s.avg_rating) + " " + BT.num(s.avg_rating, 2) : ""}</div>
+        </div></div></div>
+        <div class="col-md-8"><div class="card h-100"><div class="card-header">Rating breakdown</div><div class="card-body">
+          ${parts.map(([l, v]) => `<div class="row align-items-center mb-2"><div class="col-4">${l}</div><div class="col-6">${BT.bar(v)}</div><div class="col-2 text-end">${BT.num(v, 1)}</div></div>`).join("")}
+        </div></div></div>
+      </div>
+      <div class="row g-3 mb-3">
+        <div class="col-md-7"><div class="card h-100"><div class="card-header">Routes served</div><ul class="list-group list-group-flush">
+          ${svc.length ? svc.map(v => `<li class="list-group-item"><a href="routes.html?id=${v.route.route_id}"><b>${BT.esc(v.route.route_number)}</b> ${BT.esc(v.route.route_name)}</a>
+            <div class="small text-muted">${BT.esc(v.service_type || "")} · ${BT.fmtTime(v.first_departure)} – ${BT.fmtTime(v.last_departure)}</div></li>`).join("") : `<li class="list-group-item text-muted">No routes yet.</li>`}
+        </ul></div></div>
+        <div class="col-md-5"><div class="card h-100"><div class="card-header">Operator contact</div><ul class="list-group list-group-flush">
+          ${cts.length ? cts.map(c => `<li class="list-group-item">📞 ${BT.esc(c.contact_no)}</li>`).join("") : `<li class="list-group-item text-muted">No contact numbers.</li>`}
+        </ul></div></div>
+      </div>
+
+      ${isPassenger ? forms() : `<div class="alert alert-light border">${ctx.user ? "Admins moderate reviews but cannot write them." : `<a href="login.html?next=${encodeURIComponent("bus.html?id=" + id)}">Log in</a> to write a review or report a problem.`}</div>`}
+
+      <h4 class="mt-4">Reviews</h4>
+      <div id="reviews">${rev.length ? rev.map(r => `
+        <div class="card mb-2"><div class="card-body py-2">
+          <div class="d-flex justify-content-between">
+            <div><b>${BT.esc(r.reviewer_name)}</b> ${BT.stars(r.overall_rating)} <span class="small text-muted">${BT.num(r.overall_rating, 1)}</span></div>
+            <div class="small text-muted">${BT.fmtDate(r.created_at)}
+              ${ctx.role === "admin" ? `<button class="btn btn-sm btn-outline-danger ms-2 del-review" data-id="${r.review_id}">Delete</button>` : ""}</div>
+          </div>
+          <div class="small text-muted">Cleanliness ${r.cleanliness} · Comfort ${r.comfort} · Punctuality ${r.punctuality} · Staff ${r.staff_behaviour}</div>
+          ${r.comment ? `<div class="mt-1">${BT.esc(r.comment)}</div>` : ""}
+        </div></div>`).join("") : `<div class="text-muted">No reviews yet. Be the first!</div>`}</div>`;
+
+    const sv = BT.$("#save-btn");
+    if (sv) sv.onclick = async () => {
+      try {
+        if (isSaved) BT.must(await sb.from("saves_bus").delete().eq("bus_id", id).eq("passenger_id", ctx.user.id));
+        else BT.must(await sb.from("saves_bus").insert({ bus_id: id, passenger_id: ctx.user.id }));
+        load();
+      } catch (e) { BT.alertBox(e.message); }
+    };
+    document.querySelectorAll(".del-review").forEach(b => b.onclick = async () => {
+      if (!confirm("Delete this review?")) return;
+      try { BT.must(await sb.from("review").delete().eq("review_id", +b.dataset.id)); load(); }
+      catch (e) { BT.alertBox(e.message); }
+    });
+    const rf = BT.$("#review-form"), pf = BT.$("#report-form");
+    if (rf) rf.onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        BT.must(await sb.from("review").insert({
+          bus_id: id, passenger_id: ctx.user.id,
+          cleanliness: +BT.$("#r-clean").value, comfort: +BT.$("#r-comfort").value,
+          punctuality: +BT.$("#r-punct").value, staff_behaviour: +BT.$("#r-staff").value,
+          comment: BT.$("#r-comment").value.trim() || null }));
+        await load(); BT.alertBox("Thanks! Your review was posted.", "success");
+      } catch (e) { BT.alertBox(e.message); }
+    };
+    if (pf) pf.onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        BT.must(await sb.from("passenger_report").insert({
+          bus_id: id, passenger_id: ctx.user.id,
+          report_type: BT.$("#p-type").value, description: BT.$("#p-desc").value.trim() || null }));
+        pf.reset(); BT.alertBox("Report sent. An admin will look at it.", "success");
+      } catch (e) { BT.alertBox(e.message); }
+    };
+  }
+
+  const sel = (idv, label) => `<div class="col-6 col-md-3"><label class="form-label small">${label}</label>
+    <select id="${idv}" class="form-select">${[5, 4, 3, 2, 1].map(n => `<option value="${n}">${n} ★</option>`).join("")}</select></div>`;
+  function forms() {
+    return `<div class="row g-3">
+      <div class="col-lg-7"><div class="card"><div class="card-header">Write a review</div><div class="card-body">
+        <form id="review-form"><div class="row g-2 mb-2">
+          ${sel("r-clean", "Cleanliness")}${sel("r-comfort", "Comfort")}${sel("r-punct", "Punctuality")}${sel("r-staff", "Staff behaviour")}
+        </div>
+        <textarea id="r-comment" class="form-control mb-2" rows="2" maxlength="500" placeholder="Tell others about your ride (optional)"></textarea>
+        <button class="btn btn-primary">Post review</button></form></div></div></div>
+      <div class="col-lg-5"><div class="card"><div class="card-header">Report a problem</div><div class="card-body">
+        <form id="report-form">
+          <select id="p-type" class="form-select mb-2" required>
+            ${["Overcharging", "Overcrowding", "Rude behaviour", "Delay", "Cleanliness", "Safety", "Other"].map(t => `<option>${t}</option>`).join("")}
+          </select>
+          <textarea id="p-desc" class="form-control mb-2" rows="2" maxlength="500" placeholder="What happened?"></textarea>
+          <button class="btn btn-outline-danger">Send report</button></form></div></div></div>
+    </div>`;
+  }
+
+  load();
+  BT.sqlBox([
+`-- ratings and reliability (view bus_summary)
+SELECT * FROM bus_summary WHERE bus_id = :id;
+-- reliability_score = round(avg_rating*20 - 2*open_reports, 1)`,
+`-- routes served by this bus
+SELECT s.service_type, r.route_number, r.route_name
+FROM service s JOIN route r ON r.route_id = s.route_id WHERE s.bus_id = :id;`,
+`-- reviews (view review_feed joins review with app_user)
+SELECT * FROM review_feed WHERE bus_id = :id ORDER BY created_at DESC;`,
+`-- write a review / report (allowed only for the logged-in passenger, enforced by RLS)
+INSERT INTO review (bus_id, passenger_id, cleanliness, comfort, punctuality, staff_behaviour, comment) VALUES (...);
+INSERT INTO passenger_report (bus_id, passenger_id, report_type, description) VALUES (...);`]);
+})();
+</script>
+</body>
+</html>

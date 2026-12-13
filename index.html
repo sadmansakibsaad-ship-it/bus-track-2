@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Find a bus – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app">
+  <div class="hero mb-4">
+    <h1>Which bus gets me there?</h1>
+    <p class="mb-3">Pick where you are and where you are going. BusTrack lists the buses, fares and reliability.</p>
+    <form id="search-form" class="row g-2 align-items-end">
+      <div class="col-md-5"><label class="form-label">From</label><select id="from" class="form-select" required></select></div>
+      <div class="col-md-1 d-grid"><button type="button" id="swap" class="btn btn-light" title="Swap">⇄</button></div>
+      <div class="col-md-4"><label class="form-label">To</label><select id="to" class="form-select" required></select></div>
+      <div class="col-md-2 d-grid"><button class="btn btn-warning fw-semibold">Search</button></div>
+    </form>
+  </div>
+  <div id="updates"></div>
+  <div id="results"></div>
+  <div id="compare" class="mt-4"></div>
+</div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("home"); if (!ctx) return;
+  const sb = ctx.sb;
+  const from = BT.$("#from"), to = BT.$("#to");
+  let rows = [], selected = new Set();
+
+  try {
+    const stops = BT.must(await sb.from("bus_stop").select("stop_id,stop_name,area").order("stop_name"));
+    const opts = stops.map(s => `<option value="${s.stop_id}">${BT.esc(s.stop_name)}${s.area ? " – " + BT.esc(s.area) : ""}</option>`).join("");
+    from.innerHTML = `<option value="">Choose a stop…</option>` + opts;
+    to.innerHTML   = `<option value="">Choose a stop…</option>` + opts;
+  } catch (e) { BT.alertBox("Could not load stops: " + e.message); }
+
+  BT.$("#swap").onclick = () => { const t = from.value; from.value = to.value; to.value = t; };
+
+  BT.$("#search-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    selected.clear(); BT.$("#compare").innerHTML = ""; BT.$("#updates").innerHTML = "";
+    if (from.value === to.value) { BT.alertBox("Choose two different stops.", "warning"); return; }
+    BT.$("#results").innerHTML = `<div class="text-center text-muted py-4">Searching…</div>`;
+    try {
+      rows = BT.must(await sb.rpc("search_buses", { p_from: +from.value, p_to: +to.value }));
+      showUpdates();
+      draw("fare");
+    } catch (e) { BT.$("#results").innerHTML = ""; BT.alertBox(e.message); }
+  };
+
+  async function showUpdates() {
+    const ids = [...new Set(rows.map(r => r.route_id))];
+    if (!ids.length) return;
+    const ups = BT.must(await sb.from("route_update")
+      .select("update_type,description,end_time,route:route_id(route_number)")
+      .in("route_id", ids).in("status", ["Verified", "Published"]));
+    const live = ups.filter(u => !u.end_time || new Date(u.end_time) > new Date());
+    BT.$("#updates").innerHTML = live.map(u =>
+      `<div class="alert alert-warning py-2 mb-2"><b>⚠ ${BT.esc(u.route.route_number)} · ${BT.esc(u.update_type)}</b> – ${BT.esc(u.description)}</div>`).join("");
+  }
+
+  function draw(sortKey) {
+    const box = BT.$("#results");
+    if (!rows.length) {
+      box.innerHTML = `<div class="alert alert-info">No direct bus found between these stops (in this direction). Try another pair, or check the <a href="routes.html">routes</a> for alternatives.</div>`;
+      return;
+    }
+    const sorted = [...rows].sort((a, b) => {
+      if (sortKey === "fare") return (a.fare ?? 1e9) - (b.fare ?? 1e9);
+      if (sortKey === "rating") return (b.avg_rating ?? -1) - (a.avg_rating ?? -1);
+      return (b.reliability_score ?? -1) - (a.reliability_score ?? -1);
+    });
+    box.innerHTML = `
+      <div class="d-flex flex-wrap justify-content-between align-items-center mb-2 gap-2">
+        <h5 class="mb-0">${rows.length} bus option${rows.length > 1 ? "s" : ""}</h5>
+        <div class="d-flex gap-2 align-items-center">
+          <label class="small text-muted">Sort by</label>
+          <select id="sort" class="form-select form-select-sm w-auto">
+            <option value="fare" ${sortKey === "fare" ? "selected" : ""}>Cheapest</option>
+            <option value="rating" ${sortKey === "rating" ? "selected" : ""}>Best rated</option>
+            <option value="rel" ${sortKey === "rel" ? "selected" : ""}>Most reliable</option>
+          </select>
+          <button id="cmp-btn" class="btn btn-sm btn-primary" disabled>Compare selected</button>
+        </div>
+      </div>
+      <div class="card"><div class="table-responsive"><table class="table align-middle mb-0">
+        <thead><tr><th></th><th>Bus</th><th>Route</th><th>Runs</th><th>Fare</th><th>Rating</th><th>Reliability</th></tr></thead>
+        <tbody>${sorted.map(r => `
+          <tr>
+            <td><input type="checkbox" class="form-check-input pick" value="${r.service_id}" ${selected.has(r.service_id) ? "checked" : ""}></td>
+            <td><a class="fw-semibold" href="bus.html?id=${r.bus_id}">${BT.esc(r.bus_name)}</a>
+                <div class="small text-muted">${BT.esc(r.operator_name)} · ${BT.esc(r.bus_type || "")}</div></td>
+            <td><a href="routes.html?id=${r.route_id}">${BT.esc(r.route_number)}</a>
+                <div class="small text-muted">${BT.esc(r.service_type || "")}</div></td>
+            <td class="small">${BT.fmtTime(r.first_departure)} – ${BT.fmtTime(r.last_departure)}</td>
+            <td class="fare">${BT.taka(r.fare)}</td>
+            <td>${r.review_count ? BT.stars(r.avg_rating) + `<div class="small text-muted">${BT.num(r.avg_rating, 1)} (${r.review_count})</div>` : `<span class="text-muted small">no reviews</span>`}</td>
+            <td>${BT.scoreBadge(r.reliability_score)}${r.report_count ? `<div class="small text-muted">${r.report_count} report${r.report_count > 1 ? "s" : ""}</div>` : ""}</td>
+          </tr>`).join("")}
+        </tbody></table></div></div>
+      <div class="form-text mt-1">Tick 2–3 buses and press “Compare selected”.</div>`;
+    BT.$("#sort").onchange = (e) => draw(e.target.value);
+    const btn = BT.$("#cmp-btn");
+    document.querySelectorAll(".pick").forEach(cb => cb.onchange = () => {
+      const id = +cb.value;
+      if (cb.checked) {
+        if (selected.size >= 3) { cb.checked = false; BT.alertBox("You can compare up to 3 buses.", "warning"); return; }
+        selected.add(id);
+      } else selected.delete(id);
+      btn.disabled = selected.size < 2;
+    });
+    btn.disabled = selected.size < 2;
+    btn.onclick = compare;
+  }
+
+  async function compare() {
+    const chosen = rows.filter(r => selected.has(r.service_id));
+    try {
+      const sums = BT.must(await sb.from("bus_summary").select("*").in("bus_id", chosen.map(c => c.bus_id)));
+      const by = Object.fromEntries(sums.map(s => [s.bus_id, s]));
+      const line = (label, fn) => `<tr><th>${label}</th>${chosen.map(c => `<td>${fn(c, by[c.bus_id] || {})}</td>`).join("")}</tr>`;
+      BT.$("#compare").innerHTML = `
+        <div class="card"><div class="card-header">Comparison</div>
+        <div class="table-responsive"><table class="table table-compare mb-0">
+          <tr><th></th>${chosen.map(c => `<td class="fw-bold"><a href="bus.html?id=${c.bus_id}">${BT.esc(c.bus_name)}</a></td>`).join("")}</tr>
+          ${line("Operator", c => BT.esc(c.operator_name))}
+          ${line("Type", c => BT.esc(c.bus_type || "–"))}
+          ${line("Route", c => BT.esc(c.route_number) + " · " + BT.esc(c.service_type || ""))}
+          ${line("Fare", c => `<span class="fare">${BT.taka(c.fare)}</span>`)}
+          ${line("Cleanliness", (c, s) => BT.num(s.avg_cleanliness, 1))}
+          ${line("Comfort", (c, s) => BT.num(s.avg_comfort, 1))}
+          ${line("Punctuality", (c, s) => BT.num(s.avg_punctuality, 1))}
+          ${line("Staff behaviour", (c, s) => BT.num(s.avg_staff_behaviour, 1))}
+          ${line("Overall rating", c => BT.stars(c.avg_rating) + " " + BT.num(c.avg_rating, 2))}
+          ${line("Reviews", c => c.review_count)}
+          ${line("Open reports", c => c.report_count)}
+          ${line("Reliability score", c => BT.scoreBadge(c.reliability_score))}
+        </table></div></div>`;
+      BT.$("#compare").scrollIntoView({ behavior: "smooth" });
+    } catch (e) { BT.alertBox(e.message); }
+  }
+
+  BT.sqlBox([
+`-- stops for the drop-downs
+SELECT stop_id, stop_name, area FROM bus_stop ORDER BY stop_name;`,
+`-- search (function search_buses): buses whose route visits FROM and then TO
+SELECT b.bus_name, r.route_number, f.amount AS fare, bs.avg_rating, bs.reliability_score
+FROM route_stop a
+JOIN route_stop z ON z.route_id = a.route_id AND z.stop_sequence > a.stop_sequence
+JOIN route r      ON r.route_id = a.route_id AND r.is_active
+JOIN service s    ON s.route_id = r.route_id
+JOIN bus b        ON b.bus_id = s.bus_id AND b.status = 'Active'
+LEFT JOIN fare f  ON f.service_id = s.service_id AND f.from_stop = a.stop_id AND f.to_stop = z.stop_id
+LEFT JOIN bus_summary bs ON bs.bus_id = b.bus_id
+WHERE a.stop_id = :from AND z.stop_id = :to;`,
+`-- comparison: derived ratings per bus (view bus_summary)
+SELECT * FROM bus_summary WHERE bus_id IN (...);`]);
+})();
+</script>
+</body>
+</html>

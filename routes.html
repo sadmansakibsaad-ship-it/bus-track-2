@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routes – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app"><div class="text-muted">Loading…</div></div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("routes"); if (!ctx) return;
+  const sb = ctx.sb, id = +BT.param("id");
+  try { id ? await detail() : await list(); } catch (e) { BT.alertBox(e.message); }
+
+  async function list() {
+    const routes = BT.must(await sb.from("route").select("route_id,route_number,route_name,is_active").order("route_number"));
+    BT.$("#app").innerHTML = `<h3 class="mb-3">All routes</h3><div class="row g-3">${routes.map(r => `
+      <div class="col-md-6"><a class="text-decoration-none" href="routes.html?id=${r.route_id}"><div class="card h-100"><div class="card-body">
+        <div class="fw-bold fs-5">${BT.esc(r.route_number)}</div><div>${BT.esc(r.route_name)}</div>
+        ${r.is_active ? "" : `<span class="badge bg-secondary mt-1">Inactive</span>`}</div></div></a></div>`).join("")}</div>`;
+    BT.sqlBox(["SELECT route_id, route_number, route_name, is_active FROM route ORDER BY route_number;"]);
+  }
+
+  async function detail() {
+    const [rt, stops, svc, ups, alts, saved] = await Promise.all([
+      sb.from("route").select("*").eq("route_id", id).maybeSingle(),
+      sb.from("route_stop").select("stop_sequence, stop:stop_id(stop_id,stop_name,area)").eq("route_id", id).order("stop_sequence"),
+      sb.from("service").select("service_type,first_departure,last_departure,bus:bus_id(bus_id,bus_name,bus_type,status)").eq("route_id", id),
+      sb.from("route_update").select("*").eq("route_id", id).order("start_time", { ascending: false }),
+      sb.from("alternative_route").select("reason,priority,alt:route!alternative_route_id(route_id,route_number,route_name)").eq("preferred_route_id", id).order("priority"),
+      ctx.role === "passenger" ? sb.from("saves_route").select("route_id").eq("route_id", id).maybeSingle() : Promise.resolve({ data: null })
+    ]);
+    const r = BT.must(rt);
+    if (!r) { BT.$("#app").innerHTML = `<div class="alert alert-warning">Route not found.</div>`; return; }
+    const st = BT.must(stops), sv = BT.must(svc), up = BT.must(ups), al = BT.must(alts);
+    const isSaved = !!saved.data;
+    BT.$("#app").innerHTML = `
+      <div class="d-flex justify-content-between align-items-start mb-3">
+        <div><div class="text-muted">Route ${BT.esc(r.route_number)}</div><h2>${BT.esc(r.route_name)}</h2></div>
+        ${ctx.role === "passenger" ? `<button id="save-btn" class="btn ${isSaved ? "btn-warning" : "btn-outline-primary"}">${isSaved ? "★ Saved" : "☆ Save route"}</button>` : ""}
+      </div>
+      ${up.length ? `<h5>Live updates</h5>` + up.map(u => `
+        <div class="alert alert-${u.status === "Published" ? "warning" : "secondary"} py-2">
+          <b>${BT.esc(u.update_type)}</b> <span class="badge bg-dark">${BT.esc(u.status)}</span><br>${BT.esc(u.description)}
+          <div class="small text-muted">${BT.fmtDate(u.start_time)} → ${BT.fmtDate(u.end_time)}</div></div>`).join("") : ""}
+      <div class="row g-3">
+        <div class="col-md-5"><div class="card h-100"><div class="card-header">Stops in order</div><div class="card-body">
+          <ol class="route-line">${st.map(s => `<li><b>${BT.esc(s.stop.stop_name)}</b> <span class="small text-muted">${BT.esc(s.stop.area || "")}</span></li>`).join("")}</ol>
+        </div></div></div>
+        <div class="col-md-7">
+          <div class="card mb-3"><div class="card-header">Buses on this route</div><ul class="list-group list-group-flush">
+            ${sv.length ? sv.map(v => `<li class="list-group-item d-flex justify-content-between">
+              <span><a href="bus.html?id=${v.bus.bus_id}" class="fw-semibold">${BT.esc(v.bus.bus_name)}</a>
+              <span class="small text-muted"> ${BT.esc(v.bus.bus_type || "")} · ${BT.esc(v.service_type || "")}</span>
+              ${v.bus.status !== "Active" ? `<span class="badge bg-secondary">${BT.esc(v.bus.status)}</span>` : ""}</span>
+              <span class="small text-muted">${BT.fmtTime(v.first_departure)} – ${BT.fmtTime(v.last_departure)}</span></li>`).join("") : `<li class="list-group-item text-muted">No buses yet.</li>`}
+          </ul></div>
+          <div class="card"><div class="card-header">Alternative routes</div><ul class="list-group list-group-flush">
+            ${al.length ? al.map(a => `<li class="list-group-item"><a href="routes.html?id=${a.alt.route_id}"><b>${BT.esc(a.alt.route_number)}</b> ${BT.esc(a.alt.route_name)}</a>
+              <div class="small text-muted">${BT.esc(a.reason || "")}</div></li>`).join("") : `<li class="list-group-item text-muted">None listed.</li>`}
+          </ul></div>
+        </div>
+      </div>`;
+    const sv2 = BT.$("#save-btn");
+    if (sv2) sv2.onclick = async () => {
+      try {
+        if (isSaved) BT.must(await sb.from("saves_route").delete().eq("route_id", id).eq("passenger_id", ctx.user.id));
+        else BT.must(await sb.from("saves_route").insert({ route_id: id, passenger_id: ctx.user.id }));
+        detail();
+      } catch (e) { BT.alertBox(e.message); }
+    };
+    BT.sqlBox([
+`-- stops in order (has_stop, M:N with Stop_sequence)
+SELECT rs.stop_sequence, bs.stop_name FROM route_stop rs JOIN bus_stop bs ON bs.stop_id = rs.stop_id
+WHERE rs.route_id = :id ORDER BY rs.stop_sequence;`,
+`-- alternative routes (recursive M:N alternative_of)
+SELECT r.route_number, r.route_name, a.reason FROM alternative_route a
+JOIN route r ON r.route_id = a.alternative_route_id WHERE a.preferred_route_id = :id ORDER BY a.priority;`,
+`-- live updates: visitors only get Verified / Published rows (Row Level Security)
+SELECT * FROM route_update WHERE route_id = :id AND status IN ('Verified','Published');`]);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My account – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app"><div class="text-muted">Loading…</div></div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("account", { requireLogin: true }); if (!ctx) return;
+  const sb = ctx.sb, uid = ctx.user.id;
+  async function load() {
+    try {
+      const [sb1, sr1, rv, rp] = await Promise.all([
+        sb.from("saves_bus").select("bus:bus_id(bus_id,bus_name,bus_type)").eq("passenger_id", uid),
+        sb.from("saves_route").select("route:route_id(route_id,route_number,route_name)").eq("passenger_id", uid),
+        sb.from("review").select("review_id,cleanliness,comfort,punctuality,staff_behaviour,comment,created_at,bus:bus_id(bus_id,bus_name)").eq("passenger_id", uid).order("created_at", { ascending: false }),
+        sb.from("passenger_report").select("report_type,description,status,created_at,bus:bus_id(bus_id,bus_name)").eq("passenger_id", uid).order("created_at", { ascending: false })
+      ]);
+      draw(BT.must(sb1), BT.must(sr1), BT.must(rv), BT.must(rp));
+    } catch (e) { BT.alertBox(e.message); }
+  }
+  const empty = (t) => `<li class="list-group-item text-muted">${t}</li>`;
+  function draw(sbus, sroute, revs, reps) {
+    const p = ctx.profile || {};
+    BT.$("#app").innerHTML = `
+      <h3>My account <span class="badge ${ctx.role === "admin" ? "bg-warning text-dark" : "bg-secondary"} fs-6">${ctx.role}</span></h3>
+      <div class="row g-3 mt-1">
+        <div class="col-lg-4"><div class="card"><div class="card-header">Profile</div><div class="card-body">
+          <form id="profile-form">
+            <label class="form-label small">Email</label><input class="form-control mb-2" value="${BT.esc(p.email || ctx.user.email)}" disabled>
+            <label class="form-label small">Name</label><input id="p-name" class="form-control mb-2" value="${BT.esc(p.name || "")}" required maxlength="100">
+            <label class="form-label small">Phone</label><input id="p-phone" class="form-control mb-3" value="${BT.esc(p.phone || "")}" maxlength="20">
+            <button class="btn btn-primary btn-sm">Save profile</button>
+          </form></div></div>
+          ${ctx.role === "admin" ? `<a href="admin.html" class="btn btn-warning w-100 mt-3">Open admin panel</a>` : ""}
+        </div>
+        <div class="col-lg-8">
+          <div class="card mb-3"><div class="card-header">Saved buses</div><ul class="list-group list-group-flush">
+            ${sbus.length ? sbus.map(x => `<li class="list-group-item"><a href="bus.html?id=${x.bus.bus_id}">${BT.esc(x.bus.bus_name)}</a> <span class="small text-muted">${BT.esc(x.bus.bus_type || "")}</span></li>`).join("") : empty("No saved buses. Open a bus and press ☆ Save.")}
+          </ul></div>
+          <div class="card mb-3"><div class="card-header">Saved routes</div><ul class="list-group list-group-flush">
+            ${sroute.length ? sroute.map(x => `<li class="list-group-item"><a href="routes.html?id=${x.route.route_id}"><b>${BT.esc(x.route.route_number)}</b> ${BT.esc(x.route.route_name)}</a></li>`).join("") : empty("No saved routes.")}
+          </ul></div>
+          <div class="card mb-3"><div class="card-header">My reviews</div><ul class="list-group list-group-flush">
+            ${revs.length ? revs.map(r => `<li class="list-group-item d-flex justify-content-between gap-2"><div>
+              <a href="bus.html?id=${r.bus.bus_id}">${BT.esc(r.bus.bus_name)}</a> ${BT.stars((r.cleanliness + r.comfort + r.punctuality + r.staff_behaviour) / 4)}
+              <div class="small">${BT.esc(r.comment || "")}</div><div class="small text-muted">${BT.fmtDate(r.created_at)}</div></div>
+              <button class="btn btn-sm btn-outline-danger align-self-start del-rev" data-id="${r.review_id}">Delete</button></li>`).join("") : empty("You have not written any reviews.")}
+          </ul></div>
+          <div class="card"><div class="card-header">My reports</div><ul class="list-group list-group-flush">
+            ${reps.length ? reps.map(r => `<li class="list-group-item"><div class="d-flex justify-content-between">
+              <span><a href="bus.html?id=${r.bus.bus_id}">${BT.esc(r.bus.bus_name)}</a> · ${BT.esc(r.report_type)}</span>
+              <span class="badge bg-${r.status === "Resolved" ? "success" : r.status === "Dismissed" ? "secondary" : r.status === "Under review" ? "info" : "warning text-dark"}">${BT.esc(r.status)}</span></div>
+              <div class="small text-muted">${BT.esc(r.description || "")}</div></li>`).join("") : empty("You have not sent any reports.")}
+          </ul></div>
+        </div>
+      </div>`;
+    BT.$("#profile-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        BT.must(await sb.from("app_user").update({ name: BT.$("#p-name").value.trim(), phone: BT.$("#p-phone").value.trim() || null }).eq("user_id", uid));
+        BT.alertBox("Profile saved. Reload to see your new name in the menu.", "success");
+      } catch (e) { BT.alertBox(e.message); }
+    };
+    document.querySelectorAll(".del-rev").forEach(b => b.onclick = async () => {
+      if (!confirm("Delete this review?")) return;
+      try { BT.must(await sb.from("review").delete().eq("review_id", +b.dataset.id)); load(); } catch (e) { BT.alertBox(e.message); }
+    });
+  }
+  load();
+  BT.sqlBox([
+`-- every query below is limited to the logged-in person by Row Level Security
+SELECT b.* FROM saves_bus s JOIN bus b ON b.bus_id = s.bus_id WHERE s.passenger_id = auth.uid();
+SELECT r.* FROM saves_route s JOIN route r ON r.route_id = s.route_id WHERE s.passenger_id = auth.uid();
+SELECT * FROM review WHERE passenger_id = auth.uid();
+SELECT * FROM passenger_report WHERE passenger_id = auth.uid();
+UPDATE app_user SET name = :name, phone = :phone WHERE user_id = auth.uid();`]);
+})();
+</script>
+</body>
+</html>

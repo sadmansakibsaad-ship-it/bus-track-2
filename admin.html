@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin – BusTrack</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+</head>
+<body>
+<div id="site-nav"></div>
+<main class="container py-4">
+  <div id="alerts"></div>
+  <div id="app"><div class="text-muted">Loading…</div></div>
+  <div id="sql-box" class="mt-4"></div>
+</main>
+<footer id="site-footer"></footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.79.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const ctx = await BT.boot("admin", { requireAdmin: true }); if (!ctx) return;
+  const sb = ctx.sb, me = ctx.user.id;
+  let routes = [];
+
+  async function count(table, filter) {
+    let q = sb.from(table).select("*", { count: "exact", head: true });
+    if (filter) q = filter(q);
+    const r = await q; return r.count ?? 0;
+  }
+
+  async function load() {
+    try {
+      routes = BT.must(await sb.from("route").select("route_id,route_number,route_name").order("route_number"));
+      const [nBus, nRoute, nRev, nPass, pendRep, pendUp, ups, reps, buses] = await Promise.all([
+        count("bus"), count("route"), count("review"), count("passenger"),
+        count("passenger_report", q => q.in("status", ["Pending", "Under review"])),
+        count("route_update", q => q.eq("status", "Pending")),
+        sb.from("route_update").select("*, route:route_id(route_number)").order("update_id", { ascending: false }),
+        sb.from("passenger_report").select("*, bus:bus_id(bus_name), passenger:passenger_id(user:app_user(name))").order("report_id", { ascending: false }),
+        sb.from("bus").select("bus_id,bus_name,bus_type,status").order("bus_name")
+      ]);
+      draw({ nBus, nRoute, nRev, nPass, pendRep, pendUp }, BT.must(ups), BT.must(reps), BT.must(buses));
+    } catch (e) { BT.alertBox(e.message); }
+  }
+
+  const stat = (label, v, cls = "") => `<div class="col-6 col-md-4 col-lg-2"><div class="card text-center"><div class="card-body py-3">
+    <div class="fs-3 fw-bold ${cls}">${v}</div><div class="small text-muted">${label}</div></div></div></div>`;
+  const badge = (s) => `<span class="badge bg-${{ Pending: "warning text-dark", Verified: "info", Published: "success", Rejected: "secondary", "Under review": "info", Resolved: "success", Dismissed: "secondary" }[s] || "light"}">${BT.esc(s)}</span>`;
+
+  function draw(c, ups, reps, buses) {
+    BT.$("#app").innerHTML = `
+      <h3>Admin panel</h3>
+      <div class="row g-2 mb-4">
+        ${stat("Passengers", c.nPass)}${stat("Buses", c.nBus)}${stat("Routes", c.nRoute)}${stat("Reviews", c.nRev)}
+        ${stat("Open reports", c.pendRep, c.pendRep ? "text-danger" : "")}${stat("Updates to verify", c.pendUp, c.pendUp ? "text-danger" : "")}
+      </div>
+
+      <div class="card mb-4"><div class="card-header">Live route updates</div><div class="card-body">
+        <form id="up-form" class="row g-2 mb-3">
+          <div class="col-md-3"><select id="u-route" class="form-select" required>${routes.map(r => `<option value="${r.route_id}">${BT.esc(r.route_number)} – ${BT.esc(r.route_name)}</option>`).join("")}</select></div>
+          <div class="col-md-2"><select id="u-type" class="form-select">${["Delay", "Diversion", "Accident", "Closure", "Other"].map(t => `<option>${t}</option>`).join("")}</select></div>
+          <div class="col-md-4"><input id="u-desc" class="form-control" placeholder="What is happening?" required maxlength="300"></div>
+          <div class="col-md-3 d-grid"><button class="btn btn-primary">Add as Pending</button></div>
+          <div class="col-md-3"><label class="small text-muted">Starts</label><input id="u-start" type="datetime-local" class="form-control"></div>
+          <div class="col-md-3"><label class="small text-muted">Ends</label><input id="u-end" type="datetime-local" class="form-control"></div>
+        </form>
+        <div class="table-responsive"><table class="table table-sm align-middle">
+          <thead><tr><th>Route</th><th>Type</th><th>Description</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>${ups.map(u => `<tr><td>${BT.esc(u.route.route_number)}</td><td>${BT.esc(u.update_type)}</td><td>${BT.esc(u.description || "")}</td><td>${badge(u.status)}</td>
+            <td class="text-nowrap">
+              ${u.status === "Pending" ? `<button class="btn btn-sm btn-outline-primary up-act" data-id="${u.update_id}" data-to="Verified">Verify</button>` : ""}
+              ${["Pending", "Verified"].includes(u.status) ? `<button class="btn btn-sm btn-success up-act" data-id="${u.update_id}" data-to="Published">Publish</button>
+              <button class="btn btn-sm btn-outline-secondary up-act" data-id="${u.update_id}" data-to="Rejected">Reject</button>` : ""}
+              <button class="btn btn-sm btn-outline-danger up-del" data-id="${u.update_id}">✕</button></td></tr>`).join("") || `<tr><td colspan="5" class="text-muted">No updates.</td></tr>`}
+          </tbody></table></div>
+      </div></div>
+
+      <div class="card mb-4"><div class="card-header">Passenger reports</div><div class="table-responsive"><table class="table table-sm align-middle mb-0">
+        <thead><tr><th>Bus</th><th>Type</th><th>Details</th><th>By</th><th>Handled by</th><th>Status</th></tr></thead>
+        <tbody>${reps.map(r => `<tr><td><a href="bus.html?id=${r.bus_id}">${BT.esc(r.bus.bus_name)}</a></td><td>${BT.esc(r.report_type)}</td>
+          <td class="small">${BT.esc(r.description || "")}<div class="text-muted">${BT.fmtDate(r.created_at)}</div></td>
+          <td>${BT.esc(r.passenger?.user?.name || "")}</td>
+          <td>${r.admin_id ? (r.admin_id === me ? "me" : "an admin") : `<span class="text-muted">–</span>`}</td>
+          <td><select class="form-select form-select-sm rep-status" data-id="${r.report_id}">
+            ${["Pending", "Under review", "Resolved", "Dismissed"].map(s => `<option ${s === r.status ? "selected" : ""}>${s}</option>`).join("")}</select></td></tr>`).join("") || `<tr><td colspan="6" class="text-muted">No reports.</td></tr>`}
+        </tbody></table></div></div>
+
+      <div class="card mb-4"><div class="card-header">Bus status</div><div class="table-responsive"><table class="table table-sm align-middle mb-0">
+        <tbody>${buses.map(b => `<tr><td><a href="bus.html?id=${b.bus_id}">${BT.esc(b.bus_name)}</a> <span class="small text-muted">${BT.esc(b.bus_type || "")}</span></td>
+          <td style="width:12rem"><select class="form-select form-select-sm bus-status" data-id="${b.bus_id}">
+            ${["Active", "Inactive", "Maintenance"].map(s => `<option ${s === b.status ? "selected" : ""}>${s}</option>`).join("")}</select></td></tr>`).join("")}
+        </tbody></table></div></div>
+
+      <div class="alert alert-light border">To add or edit operators, stops, routes, fares and services, use the
+        <b>Table Editor</b> in your Supabase dashboard (admins can also write to those tables through this site's API).
+        Reviews can be deleted from each bus page.</div>`;
+
+    BT.$("#up-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const s = BT.$("#u-start").value, e = BT.$("#u-end").value;
+      try {
+        BT.must(await sb.from("route_update").insert({
+          route_id: +BT.$("#u-route").value, update_type: BT.$("#u-type").value, description: BT.$("#u-desc").value.trim(),
+          status: "Pending", start_time: s ? new Date(s).toISOString() : null, end_time: e ? new Date(e).toISOString() : null }));
+        load();
+      } catch (err) { BT.alertBox(err.message); }
+    };
+    document.querySelectorAll(".up-act").forEach(b => b.onclick = async () => {
+      const to = b.dataset.to, patch = { status: to };
+      if (to !== "Rejected") patch.admin_id = me;
+      if (to === "Published") patch.published_at = new Date().toISOString();
+      try { BT.must(await sb.from("route_update").update(patch).eq("update_id", +b.dataset.id)); load(); } catch (err) { BT.alertBox(err.message); }
+    });
+    document.querySelectorAll(".up-del").forEach(b => b.onclick = async () => {
+      if (!confirm("Delete this update?")) return;
+      try { BT.must(await sb.from("route_update").delete().eq("update_id", +b.dataset.id)); load(); } catch (err) { BT.alertBox(err.message); }
+    });
+    document.querySelectorAll(".rep-status").forEach(s => s.onchange = async () => {
+      try { BT.must(await sb.from("passenger_report").update({ status: s.value, admin_id: me }).eq("report_id", +s.dataset.id)); load(); } catch (err) { BT.alertBox(err.message); }
+    });
+    document.querySelectorAll(".bus-status").forEach(s => s.onchange = async () => {
+      try { BT.must(await sb.from("bus").update({ status: s.value }).eq("bus_id", +s.dataset.id)); BT.alertBox("Bus status updated.", "success"); } catch (err) { BT.alertBox(err.message); }
+    });
+  }
+  load();
+  BT.sqlBox([
+`-- the admin check used everywhere (function is_admin)
+SELECT EXISTS (SELECT 1 FROM admin WHERE user_id = auth.uid());`,
+`-- verify / publish a live update (admin handles it: verifies relationship)
+UPDATE route_update SET status = 'Published', admin_id = auth.uid(), published_at = now() WHERE update_id = :id;`,
+`-- handle a passenger report (handles relationship)
+UPDATE passenger_report SET status = 'Resolved', admin_id = auth.uid() WHERE report_id = :id;`,
+`-- change bus status
+UPDATE bus SET status = 'Maintenance' WHERE bus_id = :id;`]);
+})();
+</script>
+</body>
+</html>
